@@ -1,0 +1,229 @@
+/*
+  ESP32-S3 Flow + Level + BLE (MPU6050) – SDA=GPIO8, SCL=GPIO9
+  ✅ Version C – bereinigt und lauffähig
+*/
+
+#include <WiFi.h>
+#include <WebServer.h>
+#include <Preferences.h>
+#include <ESPmDNS.h>
+#include <Wire.h>
+#include <Adafruit_MPU6050.h>
+#include <Adafruit_Sensor.h>
+#include <math.h>
+#include <NimBLEDevice.h>
+#include <NimBLEServer.h>
+#include <NimBLEUtils.h>
+
+// ============ Locks ============
+portMUX_TYPE gMux = portMUX_INITIALIZER_UNLOCKED;
+template<typename T> T READ_CRIT(const T& v){portENTER_CRITICAL(&gMux);T x=v;portEXIT_CRITICAL(&gMux);return x;}
+template<typename T, typename U> void WRITE_CRIT(T& dst, const U& src){portENTER_CRITICAL(&gMux);dst=src;portEXIT_CRITICAL(&gMux);}
+
+// ============ Pins & Flow ============
+#define FLOW_PIN 42
+#define ISR_EDGE FALLING
+#define MIN_PULSE_US 300
+const uint32_t SAMPLE_MS = 1000;
+
+// ============ WLAN ============
+const char* STA_SSID  = "tH2-6112000580";
+const char* STA_PASS  = "2740447873491387";
+const char* AP_SSID   = "ESP32-Flow";
+const char* AP_PASS   = "12345678";
+const char* MDNS_HOST = "esp32-flow";
+
+WebServer server(80);
+Preferences prefs;
+
+// ============ Variablen ============
+volatile uint32_t pulseCount = 0, lastPulseUs = 0;
+double   K_ppl=880, K_slow=1096, K_fast=974;
+uint32_t P_slow=40, P_fast=50;
+double totalResettable=0,totalLifetime=0,lastFlowLmin=0;
+uint32_t lastPps=0;
+double lastKeff=0; uint32_t ppsForK=0;
+bool optShowCal=true,optShowPps=true,optDark=false;
+double tankCapLiters=100,tankLeftLiters=100;
+static const int HIST_N=10; double histVals[HIST_N]={0};
+double tolGreenDeg=1.0,tolYellowDeg=2.0;
+
+// ============ MPU6050 ============
+Adafruit_MPU6050 mpu; bool mpuReady=false;
+double levelOffPitch=0,levelOffRoll=0;
+volatile double rawPitchDeg=0,rawRollDeg=0;
+const uint32_t MPU_SAMPLE_MS=100; uint32_t lastMpuRead=0;
+
+// ============ BLE ============
+NimBLEServer* pServer=nullptr;
+NimBLECharacteristic* pTx=nullptr;
+NimBLECharacteristic* pRx=nullptr;
+bool deviceConnected=false;
+
+#define NUS_SERVICE_UUID "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
+#define NUS_RX_CHAR_UUID "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"
+#define NUS_TX_CHAR_UUID "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"
+
+// ========= ISR =========
+void IRAM_ATTR onFlowPulse(){
+  uint32_t nowUs=micros();
+  if(nowUs-lastPulseUs<MIN_PULSE_US)return;
+  lastPulseUs=nowUs;pulseCount++;
+}
+
+// ========= Hilfsfunktionen =========
+double kForPps(uint32_t pps){
+  if(P_fast<=P_slow)return K_ppl;
+  if(pps<=P_slow)return K_slow;
+  if(pps>=P_fast)return K_fast;
+  double t=(double)(pps-P_slow)/(P_fast-P_slow);
+  return K_slow+t*(K_fast-K_slow);
+}
+
+static inline double rad2deg(double r){return r*180.0/M_PI;}
+void updateMPU(){
+  if(!mpuReady)return;
+  sensors_event_t a,g,t;
+  mpu.getEvent(&a,&g,&t);
+  double roll=atan2(a.acceleration.y,a.acceleration.z);
+  double pitch=atan2(-a.acceleration.x,sqrt(a.acceleration.y*a.acceleration.y+a.acceleration.z*a.acceleration.z));
+  rawPitchDeg=rad2deg(pitch);
+  rawRollDeg=rad2deg(roll);
+}
+
+// ========= BLE Send =========
+void bleSend(const String& s){
+  if(!deviceConnected||!pTx)return;
+  pTx->setValue((uint8_t*)s.c_str(),s.length());
+  pTx->notify();
+}
+
+// ========= BLE Callbacks =========
+class ServerCallbacks:public NimBLEServerCallbacks{
+  void onConnect(NimBLEServer* s){deviceConnected=true;Serial.println("[BLE] Connected");}
+  void onDisconnect(NimBLEServer* s){deviceConnected=false;Serial.println("[BLE] Disconnected -> restart advertising");NimBLEDevice::startAdvertising();}
+};
+
+class RxCallbacks:public NimBLECharacteristicCallbacks{
+  void onWrite(NimBLECharacteristic* ch){
+    std::string v=ch->getValue();
+    if(v.empty())return;
+    String c(v.c_str()); c.trim(); if(!c.length())return;
+
+    if(c.equalsIgnoreCase("metrics")){
+      String json="{\"lmin\":"+String(lastFlowLmin,3)+",\"t0\":"+String(totalResettable,3)+",\"t2\":"+String(totalLifetime,3)+",\"pps\":"+String(lastPps)+",\"tankCap\":"+String(tankCapLiters,1)+",\"tankLeft\":"+String(tankLeftLiters,1)+"}";
+      bleSend(json);return;
+    }
+    if(c.equalsIgnoreCase("level")){
+      updateMPU();
+      double dp=READ_CRIT(rawPitchDeg)-READ_CRIT(levelOffPitch);
+      double dr=READ_CRIT(rawRollDeg)-READ_CRIT(levelOffRoll);
+      String json="{\"dp\":"+String(dp,2)+",\"dr\":"+String(dr,2)+"}";
+      bleSend(json);return;
+    }
+  }
+};
+
+// ========= Persistenz =========
+void loadState(){
+  prefs.begin("flow",true);
+  totalLifetime=prefs.getDouble("life",0);
+  totalResettable=prefs.getDouble("reset",0);
+  K_ppl=prefs.getDouble("k",880);K_slow=prefs.getDouble("k_slow",1096);K_fast=prefs.getDouble("k_fast",974);
+  P_slow=prefs.getUInt("p_slow",40);P_fast=prefs.getUInt("p_fast",50);
+  optShowCal=prefs.getBool("opt_cal",true);optShowPps=prefs.getBool("opt_pps",true);optDark=prefs.getBool("opt_dark",false);
+  tankCapLiters=prefs.getDouble("tankcap",100);
+  levelOffPitch=prefs.getDouble("offP",0);levelOffRoll=prefs.getDouble("offR",0);
+  tolGreenDeg=prefs.getDouble("tolG",1);tolYellowDeg=prefs.getDouble("tolY",2);
+  for(int i=0;i<HIST_N;i++){String key="hist"+String(i);histVals[i]=prefs.getDouble(key.c_str(),0);}
+  prefs.end(); tankLeftLiters=max(0.0,tankCapLiters-totalResettable);
+}
+
+void saveStateSafe(){
+  prefs.begin("flow",false);
+  prefs.putDouble("life",totalLifetime);
+  prefs.putDouble("reset",totalResettable);
+  prefs.putDouble("k",K_ppl);prefs.putDouble("k_slow",K_slow);prefs.putDouble("k_fast",K_fast);
+  prefs.putUInt("p_slow",P_slow);prefs.putUInt("p_fast",P_fast);
+  prefs.putBool("opt_cal",optShowCal);prefs.putBool("opt_pps",optShowPps);prefs.putBool("opt_dark",optDark);
+  prefs.putDouble("tankcap",tankCapLiters);
+  prefs.putDouble("offP",levelOffPitch);prefs.putDouble("offR",levelOffRoll);
+  prefs.putDouble("tolG",tolGreenDeg);prefs.putDouble("tolY",tolYellowDeg);
+  for(int i=0;i<HIST_N;i++){String key="hist"+String(i);prefs.putDouble(key.c_str(),histVals[i]);}
+  prefs.end();
+}
+
+// ========= Wi-Fi =========
+void startWiFi(){
+  WiFi.mode(WIFI_MODE_APSTA);
+  WiFi.softAP(AP_SSID,AP_PASS);
+  WiFi.setSleep(true);
+  WiFi.begin(STA_SSID,STA_PASS);
+  Serial.printf("[WiFi] Verbinde zu %s ...\n",STA_SSID);
+  uint32_t t0=millis();
+  while(WiFi.status()!=WL_CONNECTED && millis()-t0<15000){delay(250);Serial.print(".");}
+  Serial.println();
+  Serial.printf("[WiFi] STA IP: %s | AP IP: %s\n",WiFi.localIP().toString().c_str(),WiFi.softAPIP().toString().c_str());
+  if(MDNS.begin(MDNS_HOST)){MDNS.addService("http","tcp",80);Serial.printf("[mDNS] http://%s.local\n",MDNS_HOST);}
+}
+
+// ========= BLE Start =========
+void startBLE(){
+  NimBLEDevice::init("ESP32-Flow");
+  NimBLEDevice::setOwnAddrType(BLE_OWN_ADDR_PUBLIC);
+  NimBLEDevice::setPower(ESP_PWR_LVL_P9);
+  NimBLEDevice::setMTU(185);
+
+  pServer=NimBLEDevice::createServer();
+  pServer->setCallbacks(new ServerCallbacks());
+
+  NimBLEService* svc=pServer->createService(NUS_SERVICE_UUID);
+  pTx=svc->createCharacteristic(NUS_TX_CHAR_UUID,NIMBLE_PROPERTY::NOTIFY);
+  pRx=svc->createCharacteristic(NUS_RX_CHAR_UUID,NIMBLE_PROPERTY::WRITE|NIMBLE_PROPERTY::WRITE_NR);
+  pRx->setCallbacks(new RxCallbacks());
+  svc->start();
+
+  NimBLEAdvertising* adv=NimBLEDevice::getAdvertising();
+  NimBLEAdvertisementData advData,scanData;
+  advData.setName("ESP32-Flow");
+  advData.addServiceUUID(NUS_SERVICE_UUID);
+  scanData.setName("ESP32-Flow");
+  adv->setAdvertisementData(advData);
+  adv->setScanResponseData(scanData);
+  adv->setMinInterval(160);adv->setMaxInterval(240);
+  adv->addServiceUUID(NUS_SERVICE_UUID);
+  NimBLEDevice::startAdvertising();
+  Serial.println("[BLE] NUS gestartet & advertising");
+}
+
+// ========= Setup =========
+void setup(){
+  Serial.begin(115200);delay(200);
+  Serial.println("=== ESP32-S3 Flow + Level + BLE ===");
+  loadState();
+  pinMode(FLOW_PIN,INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(FLOW_PIN),onFlowPulse,ISR_EDGE);
+
+  Wire.begin(8,9);
+  if(mpu.begin()){mpuReady=true;mpu.setAccelerometerRange(MPU6050_RANGE_4_G);mpu.setGyroRange(MPU6050_RANGE_250_DEG);mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);Serial.println("[MPU] OK");}
+  else Serial.println("[MPU] nicht gefunden");
+
+  startWiFi();
+  startBLE();
+}
+
+// ========= Loop =========
+void loop(){
+  static uint32_t lastSample=0;static double sinceSave=0;
+  uint32_t now=millis();
+  if(now-lastSample>=SAMPLE_MS){
+    lastSample=now;
+    noInterrupts();uint32_t pulses=pulseCount;pulseCount=0;interrupts();
+    WRITE_CRIT(lastPps,pulses);
+    double K_eff=kForPps(pulses);if(K_eff<=0)K_eff=K_ppl;WRITE_CRIT(lastKeff,K_eff);
+    double liters=pulses/K_eff;WRITE_CRIT(lastFlowLmin,liters*60.0);
+    totalResettable+=liters;totalLifetime+=liters;tankLeftLiters=max(0.0,tankCapLiters-totalResettable);
+    sinceSave+=liters;if(sinceSave>=0.5){saveStateSafe();sinceSave=0;}
+  }
+  if(mpuReady && (millis()-lastMpuRead>=MPU_SAMPLE_MS)){lastMpuRead=millis();updateMPU();}
+}
