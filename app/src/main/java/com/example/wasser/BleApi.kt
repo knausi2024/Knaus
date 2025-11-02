@@ -1,12 +1,15 @@
 package com.example.wasser
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.*
 import android.bluetooth.le.BluetoothLeScanner
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
 import android.content.Context
+import android.content.pm.PackageManager
 import android.util.Log
+import androidx.core.content.ContextCompat
 
 @SuppressLint("MissingPermission")
 class BleApi(private val context: Context) {
@@ -25,13 +28,13 @@ class BleApi(private val context: Context) {
     // Callback für FlowScreenBLE
     var onDataReceived: ((String) -> Unit)? = null
 
-    private val serviceUUID = java.util.UUID.fromString("0000FFE0-0000-1000-8000-00805F9B34FB")
-    private val txUUID = java.util.UUID.fromString("0000FFE1-0000-1000-8000-00805F9B34FB")
-    private val rxUUID = java.util.UUID.fromString("0000FFE1-0000-1000-8000-00805F9B34FB")
+    private val serviceUUID = BleIds.SERVICE
+    private val txUUID = BleIds.TX_NOTIFY
+    private val rxUUID = BleIds.RX_WRITE
 
     // --- Scan starten ---
     fun startScan(onDeviceFound: (BluetoothDevice) -> Unit) {
-        if (bluetoothAdapter == null || !bluetoothAdapter.isEnabled) {
+        if (bluetoothAdapter == null || !bluetoothAdapter.isEnabled || ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED) {
             Log.e("BLE", "Bluetooth nicht aktiviert")
             return
         }

@@ -23,6 +23,11 @@ class MainActivity : ComponentActivity() {
         setContent {
             WasserTheme {
                 var currentScreen by remember { mutableStateOf("flow") }
+                val context = this
+
+                RequestPermissions(
+                    context = context,
+                )
 
                 Scaffold(
                     topBar = {
