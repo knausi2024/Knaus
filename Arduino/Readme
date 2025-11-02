@@ -1,0 +1,73 @@
+# 🚀 ESP32 Flow & Level Monitor + Android App
+
+Ein kombiniertes Projekt aus **ESP32 (Flow- und Level-Sensor)** und einer **Android-App**, die über **Bluetooth Low Energy (BLE)** Live-Daten empfängt und anzeigt.
+Ideal für z. B. Wassertanks, Durchflussmessung, oder Neigungserkennung mit dem MPU6050.
+
+---
+
+## 🧠 Projektübersicht
+
+### 🔹 ESP32-S3
+Der ESP32 erfasst:
+- **Durchflussmenge (L/min)**
+- **Gesamtverbrauch (Lebenszeit & zurücksetzbar)**
+- **Tankinhalt in Litern**
+- **Neigungswinkel (Level) über MPU6050**
+- **BLE-Kommunikation** zur Android-App
+- **WLAN-Server (optional)** mit Webinterface unter `http://esp32.local` oder `http://192.168.x.x`
+
+💾 Daten (z. B. Kalibrierung, K-Faktor, Lebenszeit) werden dauerhaft im NVS-Speicher abgelegt.
+
+---
+
+### 🔹 Android App
+Geschrieben in **Kotlin / Jetpack Compose**, die App verbindet sich über BLE mit dem ESP32.
+
+#### Hauptfunktionen:
+- 📊 **Live-Werte anzeigen** (Flow, Tankfüllstand, Level)
+- ⚙️ **Einstellungsseite** mit Kalibrierung, Toleranz & Reset
+- 🧭 **Level-Seite** mit Neigungsanzeige (Pitch/Roll)
+- 🔄 **Zurücksetzen der Lebenszeit** mit Passwort (1234)
+- 🔔 **Automatische BLE-Verbindung** zum Gerät `ESP32-Flow`
+
+---
+
+## ⚙️ Setup
+
+### 🔸 ESP32 Firmware
+1. Öffne den Sketch in der **Arduino IDE**
+2. Installiere die benötigten Libraries:
+   - `NimBLE-Arduino`
+   - `Adafruit_MPU6050`
+   - `Adafruit Unified Sensor`
+   - `Adafruit BusIO`
+   - `Preferences`
+   - `WiFi`, `WebServer`, `ESPmDNS`
+3. Wähle Board: **ESP32S3 Dev Module**
+4. Lade den Sketch hoch
+
+💡 Der ESP32 startet als Access Point **ESP32-Flow** und bewirbt sich auch per BLE.
+
+---
+
+### 🔸 Android App
+1. Öffne das Projekt in **Android Studio**
+2. Stelle sicher, dass die `build.gradle.kts` korrekt konfiguriert ist (Compose aktiviert)
+3. Starte die App auf deinem Smartphone
+4. Aktiviere **Bluetooth** und **Standort**
+5. Verbinde dich mit **ESP32-Flow**
+
+---
+
+## 🔗 Kommunikation (BLE)
+
+| Service | UUID | Beschreibung |
+|----------|------|---------------|
+| Nordic UART Service | `6e400001-b5a3-f393-e0a9-e50e24dcca9e` | Basis für Datentransfer |
+| TX (Notify) | `6e400003-b5a3-f393-e0a9-e50e24dcca9e` | ESP → App |
+| RX (Write) | `6e400002-b5a3-f393-e0a9-e50e24dcca9e` | App → ESP |
+
+---
+
+## 🧩 Ordnerstruktur
+
