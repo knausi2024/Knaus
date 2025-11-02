@@ -1,6 +1,6 @@
 /*
   ESP32-S3 Flow + Level + BLE (MPU6050) – SDA=GPIO8, SCL=GPIO9
-  ✅ Version C – bereinigt und lauffähig
+  ✅ Version: BLE-Streaming aktiv (TX sendet jede Sekunde automatisch)
 */
 
 #include <WiFi.h>
@@ -11,9 +11,12 @@
 #include <Adafruit_MPU6050.h>
 #include <Adafruit_Sensor.h>
 #include <math.h>
-#include <NimBLEDevice.h>
-#include <NimBLEServer.h>
-#include <NimBLEUtils.h>
+
+// ======= BLE (klassische Arduino-ESP32 BLE-Lib) =======
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
 
 // ============ Locks ============
 portMUX_TYPE gMux = portMUX_INITIALIZER_UNLOCKED;
@@ -55,10 +58,11 @@ volatile double rawPitchDeg=0,rawRollDeg=0;
 const uint32_t MPU_SAMPLE_MS=100; uint32_t lastMpuRead=0;
 
 // ============ BLE ============
-NimBLEServer* pServer=nullptr;
-NimBLECharacteristic* pTx=nullptr;
-NimBLECharacteristic* pRx=nullptr;
+BLEServer* pServer = nullptr;
+BLECharacteristic* pTx = nullptr;
+BLECharacteristic* pRx = nullptr;
 bool deviceConnected=false;
+bool streamOn = true; // <<<< Auto-Streaming an/aus
 
 #define NUS_SERVICE_UUID "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
 #define NUS_RX_CHAR_UUID "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"
@@ -94,33 +98,59 @@ void updateMPU(){
 // ========= BLE Send =========
 void bleSend(const String& s){
   if(!deviceConnected||!pTx)return;
-  pTx->setValue((uint8_t*)s.c_str(),s.length());
+  pTx->setValue((uint8_t*)s.c_str(), s.length());
   pTx->notify();
 }
 
+// Eine JSON-Antwort für Kennwerte
+void sendMetricsJSON(){
+  String json="{\"lmin\":"+String(lastFlowLmin,3)+
+              ",\"t0\":"+String(totalResettable,3)+
+              ",\"t2\":"+String(totalLifetime,3)+
+              ",\"pps\":"+String(lastPps)+
+              ",\"tankCap\":"+String(tankCapLiters,1)+
+              ",\"tankLeft\":"+String(tankLeftLiters,1)+"}";
+  bleSend(json);
+}
+
 // ========= BLE Callbacks =========
-class ServerCallbacks:public NimBLEServerCallbacks{
-  void onConnect(NimBLEServer* s){deviceConnected=true;Serial.println("[BLE] Connected");}
-  void onDisconnect(NimBLEServer* s){deviceConnected=false;Serial.println("[BLE] Disconnected -> restart advertising");NimBLEDevice::startAdvertising();}
+class ServerCallbacks: public BLEServerCallbacks{
+  void onConnect(BLEServer* s) override {
+    deviceConnected=true;
+    Serial.println("[BLE] Connected");
+  }
+  void onDisconnect(BLEServer* s) override {
+    deviceConnected=false;
+    Serial.println("[BLE] Disconnected -> restart advertising");
+    // Restart advertising
+    s->getAdvertising()->start();
+  }
 };
 
-class RxCallbacks:public NimBLECharacteristicCallbacks{
-  void onWrite(NimBLECharacteristic* ch){
-    std::string v=ch->getValue();
-    if(v.empty())return;
-    String c(v.c_str()); c.trim(); if(!c.length())return;
+class RxCallbacks: public BLECharacteristicCallbacks{
+  void onWrite(BLECharacteristic* ch) override {
+    // In der ESP32 BLE-Lib ist getValue() ein Arduino String
+    String v = ch->getValue();
+    v.trim();
+    if(!v.length()) return;
 
-    if(c.equalsIgnoreCase("metrics")){
-      String json="{\"lmin\":"+String(lastFlowLmin,3)+",\"t0\":"+String(totalResettable,3)+",\"t2\":"+String(totalLifetime,3)+",\"pps\":"+String(lastPps)+",\"tankCap\":"+String(tankCapLiters,1)+",\"tankLeft\":"+String(tankLeftLiters,1)+"}";
-      bleSend(json);return;
+    // einfache Kommandos (kleinschreibung vergleichen)
+    String c = v; c.toLowerCase();
+
+    if (c == "metrics") {
+      sendMetricsJSON();
+      return;
     }
-    if(c.equalsIgnoreCase("level")){
+    if (c == "level") {
       updateMPU();
       double dp=READ_CRIT(rawPitchDeg)-READ_CRIT(levelOffPitch);
       double dr=READ_CRIT(rawRollDeg)-READ_CRIT(levelOffRoll);
       String json="{\"dp\":"+String(dp,2)+",\"dr\":"+String(dr,2)+"}";
-      bleSend(json);return;
+      bleSend(json);
+      return;
     }
+    if (c == "stream on")  { streamOn = true;  bleSend("{\"ok\":\"stream on\"}");  return; }
+    if (c == "stream off") { streamOn = false; bleSend("{\"ok\":\"stream off\"}"); return; }
   }
 };
 
@@ -169,37 +199,45 @@ void startWiFi(){
 
 // ========= BLE Start =========
 void startBLE(){
-  NimBLEDevice::init("ESP32-Flow");
-  NimBLEDevice::setOwnAddrType(BLE_OWN_ADDR_PUBLIC);
-  NimBLEDevice::setPower(ESP_PWR_LVL_P9);
-  NimBLEDevice::setMTU(185);
+  BLEDevice::init("ESP32-Flow");
+  // Optional: MTU hoch (wird clientseitig verhandelt)
+  BLEDevice::setMTU(517);
 
-  pServer=NimBLEDevice::createServer();
+  pServer = BLEDevice::createServer();
   pServer->setCallbacks(new ServerCallbacks());
 
-  NimBLEService* svc=pServer->createService(NUS_SERVICE_UUID);
-  pTx=svc->createCharacteristic(NUS_TX_CHAR_UUID,NIMBLE_PROPERTY::NOTIFY);
-  pRx=svc->createCharacteristic(NUS_RX_CHAR_UUID,NIMBLE_PROPERTY::WRITE|NIMBLE_PROPERTY::WRITE_NR);
+  BLEService* svc = pServer->createService(NUS_SERVICE_UUID);
+
+  // TX: NOTIFY + READ (mit CCCD, damit Clients subscriben können)
+  pTx = svc->createCharacteristic(
+    NUS_TX_CHAR_UUID,
+    BLECharacteristic::PROPERTY_NOTIFY | BLECharacteristic::PROPERTY_READ
+  );
+  pTx->addDescriptor(new BLE2902()); // CCCD
+
+  // RX: WRITE + WRITE_NR
+  pRx = svc->createCharacteristic(
+    NUS_RX_CHAR_UUID,
+    BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR
+  );
   pRx->setCallbacks(new RxCallbacks());
+
   svc->start();
 
-  NimBLEAdvertising* adv=NimBLEDevice::getAdvertising();
-  NimBLEAdvertisementData advData,scanData;
-  advData.setName("ESP32-Flow");
-  advData.addServiceUUID(NUS_SERVICE_UUID);
-  scanData.setName("ESP32-Flow");
-  adv->setAdvertisementData(advData);
-  adv->setScanResponseData(scanData);
-  adv->setMinInterval(160);adv->setMaxInterval(240);
+  BLEAdvertising* adv = BLEDevice::getAdvertising();
   adv->addServiceUUID(NUS_SERVICE_UUID);
-  NimBLEDevice::startAdvertising();
-  Serial.println("[BLE] NUS gestartet & advertising");
+  adv->setScanResponse(true);
+  adv->setMinPreferred(0x06);  // optional
+  adv->setMinPreferred(0x12);  // optional
+  BLEDevice::startAdvertising();
+
+  Serial.println("[BLE] UART-Service gestartet & advertising");
 }
 
 // ========= Setup =========
 void setup(){
   Serial.begin(115200);delay(200);
-  Serial.println("=== ESP32-S3 Flow + Level + BLE ===");
+  Serial.println("=== ESP32-S3 Flow + Level + BLE (Streaming) ===");
   loadState();
   pinMode(FLOW_PIN,INPUT_PULLUP);
   attachInterrupt(digitalPinToInterrupt(FLOW_PIN),onFlowPulse,ISR_EDGE);
@@ -216,14 +254,34 @@ void setup(){
 void loop(){
   static uint32_t lastSample=0;static double sinceSave=0;
   uint32_t now=millis();
+
   if(now-lastSample>=SAMPLE_MS){
     lastSample=now;
+
+    // Pulse in den letzten SAMPLE_MS übernehmen
     noInterrupts();uint32_t pulses=pulseCount;pulseCount=0;interrupts();
     WRITE_CRIT(lastPps,pulses);
-    double K_eff=kForPps(pulses);if(K_eff<=0)K_eff=K_ppl;WRITE_CRIT(lastKeff,K_eff);
-    double liters=pulses/K_eff;WRITE_CRIT(lastFlowLmin,liters*60.0);
-    totalResettable+=liters;totalLifetime+=liters;tankLeftLiters=max(0.0,tankCapLiters-totalResettable);
-    sinceSave+=liters;if(sinceSave>=0.5){saveStateSafe();sinceSave=0;}
+
+    // Durchfluss berechnen
+    double K_eff = kForPps(pulses); if(K_eff<=0) K_eff=K_ppl; WRITE_CRIT(lastKeff,K_eff);
+    double liters = pulses / K_eff;
+    WRITE_CRIT(lastFlowLmin, liters * 60.0);
+
+    // Summen pflegen
+    totalResettable += liters;
+    totalLifetime   += liters;
+    tankLeftLiters   = max(0.0, tankCapLiters - totalResettable);
+
+    // Ab und zu speichern
+    sinceSave += liters;
+    if(sinceSave >= 0.5){ saveStateSafe(); sinceSave = 0; }
+
+    // >>> Auto-Streaming jede Sekunde (wenn verbunden & streamOn)
+    if (deviceConnected && streamOn) {
+      sendMetricsJSON();
+    }
   }
+
+  // MPU zyklisch lesen
   if(mpuReady && (millis()-lastMpuRead>=MPU_SAMPLE_MS)){lastMpuRead=millis();updateMPU();}
 }
